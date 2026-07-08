@@ -1,0 +1,183 @@
+import random
+
+import numpy as np
+from submission.model import Architecture, Network, NUM_EDGES, NUM_OPS
+import torch
+import torch.nn as nn
+
+class NAS:
+    """
+    ====================================================================================================================
+    INIT ===============================================================================================================
+    ====================================================================================================================
+    The NAS class will receive the following inputs
+        * train_loader: The train loader created by your DataProcessor
+        * valid_loader: The valid loader created by your DataProcessor
+        * metadata: A dictionary with information about this dataset, with the following keys:
+            'num_classes' : The number of output classes in the classification problem
+            'codename' : A unique string that represents this dataset
+            'input_shape': A tuple describing [n_total_datapoints, channel, height, width] of the input data
+            'time_remaining': The amount of compute time left for your submission
+            plus anything else you added in the DataProcessor
+
+        You can modify or add anything into the metadata that you wish,
+        if you want to pass messages between your classes,
+    """
+    def __init__(self, train_loader, valid_loader, metadata, clock):
+        self.train_loader = train_loader
+        self.valid_loader = valid_loader
+        self.metadata = metadata
+        self.clock=clock
+
+        self.cache = {}
+        self.device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+        self.train_epochs = 5
+
+
+    """
+    ====================================================================================================================
+    SEARCH =============================================================================================================
+    ====================================================================================================================
+    The search function is called with no arguments, and expects a PyTorch model as output. Use this to
+    perform your architecture search. 
+    """
+    def search(self):
+        evo = RegularizedEvolution(
+            population_size=50,
+            sample_size=10
+        )
+
+        # Evaluate initial population
+        for arch in evo.population:
+            arch.fitness = self.evaluate(arch)
+
+        best = max(evo.population, key=lambda x: x.fitness)
+
+        while not self.clock.is_expired(): #TODO Make this better with the clock
+            child = evo.step(self.evaluate)
+
+            if child.fitness > best.fitness:
+                best = child
+
+        return Network(best.genes)
+    
+    def evaluate(self, architecture : Architecture):
+        """
+        Evaluates a model build from the given dataset
+
+        Parameters
+        ----------
+        architecture : Architecture
+            architecture from which model should be build from
+            TODO could turn this into a list of 3 architectures
+        """
+        key = tuple(architecture.genes)
+        if key in self.cache:
+            return self.cache[key]
+
+        model = Network(architecture).to(self.device)
+
+        optimizer = torch.optim.SGD(model.parameters(), lr=0.01, momentum=0.9)
+        criterion = nn.CrossEntropyLoss()
+
+        for epoch in range(self.train_epochs):
+            model.train()
+            for x, y in self.train_loader:
+                x, y = x.to(self.device), y.to(self.device)
+
+                optimizer.zero_grad()
+                logits = model(x)
+                loss = criterion(logits, y)
+                loss.backward()
+                optimizer.step()
+
+        return self.validate(model, key)
+    
+    def validate(self, model, key):
+        """
+        Validate model using valid_loader
+
+        Parameters
+        ----------
+        model : nn.Module
+            model to be validated
+        key : list[int]
+            genes from the architecture used for caching already evaluated models
+        """
+        model.eval()
+        correct, total = 0, 0
+
+        with torch.no_grad():
+            for x, y in self.valid_loader:
+                x, y = x.to(self.device), y.to(self.device)
+
+                logits = model(x)
+                pred = logits.argmax(dim=1)
+
+                correct += (pred == y).sum().item()
+                total += y.size(0)
+
+        acc = correct / total
+        self.cache[key] = acc
+        return acc
+
+
+class RegularizedEvolution:
+    def __init__(self,
+                 population_size,
+                 sample_size):
+
+        self.population_size = population_size
+        self.sample_size = sample_size
+
+        self.population = [
+            Architecture.random()
+            for _ in range(population_size)
+        ]
+
+    def step(self, evaluate):
+        """
+        One step of the Evolution
+        selection -> mutation -> evaluation
+
+        Parameters
+        ----------
+        evaluate : Callable
+            function that is used to evaluate the architectures model
+        """
+        parent = self.select_parent()
+        child = self.mutate(parent)
+        child.fitness = evaluate(child)
+        self.population.append(child)
+        if len(self.population) > self.population_size:
+            self.population.pop(0)
+        return child
+
+    def mutate(self, parent):
+        """
+        mutates an architecture by changing one value in the genes to a random other value
+
+        Parameters
+        ----------
+        parent : Architecture
+            Architecture that is to be mutated
+
+        Returns
+        -------
+        child : Architecture
+            Architecture after mutation
+        """
+        child = Architecture(genes=parent.genes.copy())
+        edge = np.random.randint(NUM_EDGES)
+        old = child.genes[edge]
+        choices = [i for i in range(NUM_OPS) if i != old]
+        child.genes[edge] = np.random.choice(choices)
+        return child
+    
+    def select_parent(self):
+        """
+        Select the best performing architecture from a subset of the population.
+        Subset size is defined by `self.sample_size`
+        """
+        candidates = random.sample(self.population, self.sample_size)
+        return max(candidates, key=lambda x: x.fitness)
