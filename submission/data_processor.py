@@ -83,6 +83,13 @@ class DataProcessor:
         valid_x = self.valid_x.astype(np.float32)
         test_x = self.test_x.astype(np.float32)
 
+        # some datasets (e.g. Sudoku) store grayscale images as [N,H,W] without
+        # a channel axis - add it back so everything downstream sees [N,C,H,W]
+        if train_x.ndim == 3:
+            train_x = train_x[:, None]
+            valid_x = valid_x[:, None]
+            test_x = test_x[:, None]
+
         mean = train_x.mean(axis=(0, 2, 3), keepdims=True)
         std = train_x.std(axis=(0, 2, 3), keepdims=True) + 1e-6
 

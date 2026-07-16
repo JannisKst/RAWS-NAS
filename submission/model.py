@@ -207,9 +207,13 @@ class ResBlock(nn.Module):
 
 
         self.shortcut = nn.Sequential(
+            # ceil_mode so odd input sizes (e.g. 27x18) round up like the
+            # stride-2 conv in the main path does - otherwise the two paths
+            # come out one pixel apart and the addition crashes
             nn.AvgPool2d(
                 kernel_size=2,
-                stride=2
+                stride=2,
+                ceil_mode=True
             ),
 
             nn.Conv2d(
