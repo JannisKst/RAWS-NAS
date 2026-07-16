@@ -1,7 +1,7 @@
 import random
 
 import numpy as np
-from submission.model import Architecture, Network, NUM_EDGES, NUM_OPS
+from model import Architecture, Network, NUM_EDGES, NUM_OPS
 import torch
 import torch.nn as nn
 
@@ -33,6 +33,14 @@ class NAS:
         self.device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
         self.train_epochs = 5
 
+        # Model shape derived from dataset metadata.
+        self.num_classes = metadata["num_classes"]
+        self.input_channels = metadata["input_shape"][1]
+
+        # Fraction of the remaining time budget to reserve for the final
+        # Trainer stage; search stops once this reserve is reached.
+        self.search_time_reserve = 0.3 * self.clock.check()
+
 
     """
     ====================================================================================================================
@@ -47,19 +55,24 @@ class NAS:
             sample_size=10
         )
 
-        # Evaluate initial population
+        # Evaluate initial population (guarding the time budget as we go)
         for arch in evo.population:
+            if self.clock.check() <= self.search_time_reserve:
+                break
             arch.fitness = self.evaluate(arch)
 
+        # Drop any architectures we did not get to evaluate before the budget ran out
+        evo.population = [a for a in evo.population if a.fitness is not None]
         best = max(evo.population, key=lambda x: x.fitness)
 
-        while not self.clock.is_expired(): #TODO Make this better with the clock
+        # Keep evolving while there is time left in the search budget
+        while self.clock.check() > self.search_time_reserve:
             child = evo.step(self.evaluate)
 
             if child.fitness > best.fitness:
                 best = child
 
-        return Network(best.genes)
+        return self.build_model(best)
     
     def evaluate(self, architecture : Architecture):
         """
