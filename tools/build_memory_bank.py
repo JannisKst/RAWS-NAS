@@ -1,0 +1,231 @@
+"""
+Offline phase - build the memory bank.
+
+For every dataset under --datasets-dir we:
+  1. embed it (structural stats + a small probe network's training dynamics)
+  2. run NAS to search for good architectures
+  3. keep the top-K architectures found
+
+All of that goes into one bank.json that the online phase loads to warm-start
+search on new datasets.
+
+This trains a lot of small models, so run it on a machine with a proper GPU
+(CUDA). Example:
+
+    python tools/build_memory_bank.py --datasets-dir datasets --budget-hours 0.5
+"""
+import argparse
+import json
+import os
+import sys
+import time
+
+import numpy as np
+import torch
+
+# make the submission modules importable (nas, data_processor, retrieval, ...)
+HERE = os.path.dirname(os.path.abspath(__file__))
+SUBMISSION = os.path.join(HERE, "..", "submission")
+sys.path.insert(0, SUBMISSION)
+
+from data_processor import DataProcessor
+from nas import NAS
+from retrieval.simple_embedding import TaskEmbeddingExtractor, FEATURE_NAMES
+from retrieval.memory_bank import MemoryBank
+
+
+class Clock:
+    """Same countdown clock the competition harness uses, minus the extras."""
+
+    def __init__(self, time_limit_in_hours):
+        self.time_limit = time.perf_counter() + time_limit_in_hours * 3600
+
+    def check(self):
+        return self.time_limit - time.perf_counter()
+
+
+def pick_device():
+    if torch.cuda.is_available():
+        return "cuda"
+    mps = getattr(torch.backends, "mps", None)
+    if mps is not None and mps.is_available():
+        return "mps"
+    return "cpu"
+
+
+def load_raw(dataset_dir):
+    def load(name):
+        return np.load(os.path.join(dataset_dir, name))
+
+    with open(os.path.join(dataset_dir, "metadata")) as f:
+        metadata = json.load(f)
+
+    return (
+        load("train_x.npy"), load("train_y.npy"),
+        load("valid_x.npy"), load("valid_y.npy"),
+        load("test_x.npy"), metadata,
+    )
+
+
+def top_k_from_search(nas, k):
+    # NAS caches every architecture it evaluated (genes -> accuracy), so we just
+    # read the best ones back out instead of re-running anything.
+    ranked = sorted(nas.cache.items(), key=lambda kv: kv[1], reverse=True)
+    return [
+        {"genes": [int(g) for g in genes], "fitness": float(acc)}
+        for genes, acc in ranked[:k]
+    ]
+
+
+def subsample(x, y, n, seed=0):
+    # take a random n-sample subset - used to make big datasets tractable on a laptop
+    if n is None or n >= len(x):
+        return x, y
+    idx = np.random.default_rng(seed).choice(len(x), n, replace=False)
+    return x[idx], y[idx]
+
+
+def fmt_time(seconds):
+    seconds = int(seconds)
+    if seconds < 60:
+        return f"{seconds}s"
+    if seconds < 3600:
+        return f"{seconds // 60}m{seconds % 60:02d}s"
+    return f"{seconds // 3600}h{(seconds % 3600) // 60:02d}m"
+
+
+def attach_progress(nas, clock, every=10):
+    """
+    Wrap nas.evaluate so the (otherwise silent) search prints how it's going -
+    number of architectures tried so far, the best accuracy seen, time spent and
+    budget left. Done here rather than in nas.py so the shipped code stays clean.
+    """
+    original = nas.evaluate
+    state = {"n": 0, "best": 0.0, "start": time.perf_counter()}
+
+    def wrapped(architecture):
+        acc = original(architecture)
+        state["n"] += 1
+        if acc > state["best"]:
+            state["best"] = acc
+        if state["n"] % every == 0:
+            elapsed = time.perf_counter() - state["start"]
+            print(f"    [{state['n']:4d} archs]  best acc={state['best']:.3f}"
+                  f"  elapsed={fmt_time(elapsed)}  budget left={fmt_time(max(0, clock.check()))}",
+                  flush=True)
+        return acc
+
+    nas.evaluate = wrapped
+    return state
+
+
+def build(datasets_dir, out_dir, budget_hours, top_k, device, sub_train=None):
+    bank = MemoryBank(feature_names=FEATURE_NAMES)
+
+    # the builder walks every dataset folder, not just ones named "dataset_*",
+    # so real competition datasets (AddNIST, Language, ...) get picked up too
+    names = sorted(
+        d for d in os.listdir(datasets_dir)
+        if os.path.isdir(os.path.join(datasets_dir, d))
+        and os.path.exists(os.path.join(datasets_dir, d, "metadata"))
+    )
+    print(f"found {len(names)} datasets in {datasets_dir}: {', '.join(names)}")
+    print(f"device={device}  budget/dataset={budget_hours}h  top_k={top_k}"
+          + (f"  subsample={sub_train}" if sub_train else ""))
+
+    run_start = time.perf_counter()
+    summary = []   # one (name, n_archs, best_acc, seconds) row per dataset
+
+    for i, name in enumerate(names, 1):
+        path = os.path.join(datasets_dir, name)
+        ds_start = time.perf_counter()
+        print(f"\n=== [{i}/{len(names)}] {name} " + "=" * max(0, 40 - len(name)))
+
+        train_x, train_y, valid_x, valid_y, test_x, metadata = load_raw(path)
+        metadata["time_remaining"] = budget_hours * 3600
+        C, H, W = metadata["input_shape"][1:]
+        print(f"  codename={metadata['codename']}  classes={metadata['num_classes']}  "
+              f"shape={C}x{H}x{W}  train={len(train_x)}")
+
+        if sub_train is not None:
+            before = len(train_x)
+            train_x, train_y = subsample(train_x, train_y, sub_train)
+            print(f"  subsampled train {before} -> {len(train_x)}")
+
+        # build loaders the same way the online pipeline does
+        dp = DataProcessor(train_x, train_y, valid_x, valid_y, test_x,
+                           metadata, Clock(budget_hours))
+        train_loader, valid_loader, _ = dp.process()
+
+        # 1) embed the dataset
+        print("  [1/2] embedding dataset ...", flush=True)
+        t0 = time.perf_counter()
+        in_channels = metadata["input_shape"][1]
+        extractor = TaskEmbeddingExtractor(
+            train_loader.dataset, metadata["num_classes"], in_channels, device=device
+        )
+        embedding = extractor.build()
+        print(f"        done in {fmt_time(time.perf_counter() - t0)}")
+        for fname, val in zip(FEATURE_NAMES, embedding):
+            print(f"          {fname:<14} {val:.3f}")
+
+        # 2) search, then keep the best architectures it found
+        print(f"  [2/2] searching architectures (~{budget_hours}h budget) ...", flush=True)
+        nas = NAS(train_loader, valid_loader, metadata, Clock(budget_hours))
+        nas.device = torch.device(device)   # nas defaults to cuda/cpu; respect our choice
+        progress = attach_progress(nas, nas.clock)
+        nas.search()
+        archs = top_k_from_search(nas, top_k)
+
+        if not archs:
+            print("  WARNING: no architectures were evaluated (budget too small?) - skipping")
+            continue
+
+        ds_time = time.perf_counter() - ds_start
+        print(f"        evaluated {progress['n']} architectures, kept top {len(archs)}")
+        print("        top architectures (genes -> fitness):")
+        for a in archs:
+            print(f"          {a['genes']} -> {a['fitness']:.3f}")
+        print(f"  finished {name} in {fmt_time(ds_time)}")
+
+        bank.add(name, embedding, metadata["num_classes"], archs)
+        summary.append((name, progress["n"], archs[0]["fitness"], ds_time))
+
+    if not bank.entries:
+        print("\nno datasets produced entries - nothing to save")
+        return
+
+    bank.finalize()
+    bank.save(out_dir)
+
+    # closing recap so a long run ends with something readable
+    print("\n" + "=" * 52)
+    print(f"built bank with {len(bank.entries)} datasets in {fmt_time(time.perf_counter() - run_start)}")
+    print(f"{'dataset':<16}{'archs':>7}{'best acc':>10}{'time':>9}")
+    for name, n, best, secs in summary:
+        print(f"{name:<16}{n:>7}{best:>10.3f}{fmt_time(secs):>9}")
+    print(f"saved to {out_dir}/bank.json")
+
+
+def main():
+    p = argparse.ArgumentParser()
+    p.add_argument("--datasets-dir", default="datasets")
+    p.add_argument("--out", default="submission/retrieval/memory_bank")
+    p.add_argument("--budget-hours", type=float, default=0.5,
+                   help="compute budget for the NAS search on each dataset")
+    p.add_argument("--top-k", type=int, default=5,
+                   help="how many top architectures to store per dataset")
+    p.add_argument("--subsample", type=int, default=None,
+                   help="cap training samples per dataset (for laptop test runs). "
+                        "Note: this also changes the embedding, so leave it off for the real bank")
+    p.add_argument("--device", default=None, help="cuda / mps / cpu (auto-detected by default)")
+    args = p.parse_args()
+
+    device = args.device or pick_device()
+    print("using device:", device)
+    build(args.datasets_dir, args.out, args.budget_hours, args.top_k, device,
+          sub_train=args.subsample)
+
+
+if __name__ == "__main__":
+    main()
