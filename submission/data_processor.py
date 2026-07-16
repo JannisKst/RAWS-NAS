@@ -1,6 +1,7 @@
 import torch
 import torchvision.transforms as transforms
 import numpy as np
+from torch.utils.data import TensorDataset, DataLoader
 
 class DataProcessor:
     """
@@ -23,7 +24,15 @@ class DataProcessor:
 
     """
     def __init__(self, train_x, train_y, valid_x, valid_y, test_x, metadata, clock):
-        pass
+        self.train_x = train_x
+        self.train_y = train_y
+        self.valid_x = valid_x
+        self.valid_y = valid_y
+        self.test_x = test_x
+        self.metadata = metadata
+        self.clock = clock
+
+        self.batch_size = 64
 
     """
     ====================================================================================================================
@@ -39,4 +48,38 @@ class DataProcessor:
     Here, you can do whatever you want to the input data to process it for your NAS algorithm and training functions
     """
     def process(self):
+        # Per-channel normalisation using training-set statistics only, so no
+        # information from the validation/test splits leaks into preprocessing.
+        train_x = self.train_x.astype(np.float32)
+        valid_x = self.valid_x.astype(np.float32)
+        test_x = self.test_x.astype(np.float32)
+
+        mean = train_x.mean(axis=(0, 2, 3), keepdims=True)
+        std = train_x.std(axis=(0, 2, 3), keepdims=True) + 1e-6
+
+        def normalise(x):
+            return (x - mean) / std
+
+        train_ds = TensorDataset(
+            torch.from_numpy(normalise(train_x)),
+            torch.from_numpy(self.train_y.astype(np.int64)),
+        )
+        valid_ds = TensorDataset(
+            torch.from_numpy(normalise(valid_x)),
+            torch.from_numpy(self.valid_y.astype(np.int64)),
+        )
+        # Test split has no labels; only inputs are provided.
+        test_ds = TensorDataset(torch.from_numpy(normalise(test_x)))
+
+        train_loader = DataLoader(
+            train_ds, batch_size=self.batch_size, shuffle=True, drop_last=False
+        )
+        valid_loader = DataLoader(
+            valid_ds, batch_size=self.batch_size, shuffle=False, drop_last=False
+        )
+        # IMPORTANT: test loader must not shuffle or drop samples (harness asserts this).
+        test_loader = DataLoader(
+            test_ds, batch_size=self.batch_size, shuffle=False, drop_last=False
+        )
+
         return train_loader, valid_loader, test_loader

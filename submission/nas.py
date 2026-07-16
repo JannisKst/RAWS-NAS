@@ -74,6 +74,27 @@ class NAS:
 
         return self.build_model(best)
     
+    def build_model(self, architecture : Architecture):
+        """
+        Instantiates a Network for the given architecture, using the number of
+        classes and input channels derived from the dataset metadata.
+
+        Parameters
+        ----------
+        architecture : Architecture
+            architecture defining the searched cell
+
+        Returns
+        -------
+        Network
+            an untrained model implementing the architecture
+        """
+        return Network(
+            architecture,
+            num_classes=self.num_classes,
+            input_channels=self.input_channels,
+        )
+
     def evaluate(self, architecture : Architecture):
         """
         Evaluates a model build from the given dataset
@@ -88,7 +109,7 @@ class NAS:
         if key in self.cache:
             return self.cache[key]
 
-        model = Network(architecture).to(self.device)
+        model = self.build_model(architecture).to(self.device)
 
         optimizer = torch.optim.SGD(model.parameters(), lr=0.01, momentum=0.9)
         criterion = nn.CrossEntropyLoss()
