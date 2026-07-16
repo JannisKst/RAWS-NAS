@@ -57,6 +57,10 @@ class Trainer:
 
             self.model.train()
             for x, y in self.train_loader:
+                # Guard within the epoch too - one epoch over a big dataset can
+                # overrun the reserve on its own if we only check per epoch.
+                if self.clock.check() <= self.time_reserve:
+                    break
                 x, y = x.to(self.device), y.to(self.device)
 
                 optimizer.zero_grad()

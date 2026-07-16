@@ -32,7 +32,36 @@ class DataProcessor:
         self.metadata = metadata
         self.clock = clock
 
-        self.batch_size = 64
+        # Pick the batch size based on how big the images are (and how much VRAM
+        # we actually have), instead of hardcoding 64. Big/high-res datasets get
+        # a smaller batch so we don't OOM the GPU - an OOM crash scores -10.
+        self.batch_size = self._choose_batch_size()
+
+    def _choose_batch_size(self):
+        # values per image, e.g. 3*32*32 for CIFAR-like data
+        try:
+            _, c, h, w = self.metadata["input_shape"]
+            per_sample = int(c) * int(h) * int(w)
+        except Exception:
+            # metadata missing/odd shape - fall back to the old default
+            return 64
+
+        # Aim for a fixed number of values per batch, then clamp to a sane range.
+        # Small images keep a big batch, high-res ones shrink automatically.
+        target_values = 2_000_000
+
+        # If we're on a GPU, scale the target to the free memory we have so a
+        # small card doesn't get the same batch as a big one.
+        if torch.cuda.is_available():
+            try:
+                free, _ = torch.cuda.mem_get_info()
+                # keep a safety margin, assume ~a few bytes of activations per value
+                target_values = int(min(target_values, (free * 0.5) / 16))
+            except Exception:
+                pass
+
+        bs = target_values // max(per_sample, 1)
+        return int(max(8, min(256, bs)))
 
     """
     ====================================================================================================================

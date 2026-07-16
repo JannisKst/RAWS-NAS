@@ -115,8 +115,14 @@ class NAS:
         criterion = nn.CrossEntropyLoss()
 
         for epoch in range(self.train_epochs):
+            if self.clock.check() <= self.search_time_reserve:
+                break
             model.train()
             for x, y in self.train_loader:
+                # Also bail mid-epoch: on a large dataset a single epoch can
+                # already eat the whole reserve if we only checked once per epoch.
+                if self.clock.check() <= self.search_time_reserve:
+                    break
                 x, y = x.to(self.device), y.to(self.device)
 
                 optimizer.zero_grad()
