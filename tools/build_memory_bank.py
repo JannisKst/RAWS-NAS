@@ -119,8 +119,19 @@ def attach_progress(nas, clock, every=10):
     return state
 
 
-def build(datasets_dir, out_dir, budget_hours, top_k, device, sub_train=None):
-    bank = MemoryBank(feature_names=FEATURE_NAMES)
+def build(datasets_dir, out_dir, budget_hours, top_k, device, sub_train=None, fresh=False):
+    # Resume support: if a bank is already there we keep its datasets and only
+    # build the missing ones. Colab sessions drop a lot, so we don't want to
+    # redo hours of work just because we got disconnected. --fresh starts over.
+    bank_path = os.path.join(out_dir, "bank.json")
+    if os.path.exists(bank_path) and not fresh:
+        bank = MemoryBank.load(out_dir)
+        bank.feature_names = FEATURE_NAMES
+        done = {e["codename"] for e in bank.entries}
+        print(f"resuming from {bank_path} - already have: {sorted(done)}")
+    else:
+        bank = MemoryBank(feature_names=FEATURE_NAMES)
+        done = set()
 
     # the builder walks every dataset folder, not just ones named "dataset_*",
     # so real competition datasets (AddNIST, Language, ...) get picked up too
@@ -137,6 +148,10 @@ def build(datasets_dir, out_dir, budget_hours, top_k, device, sub_train=None):
     summary = []   # one (name, n_archs, best_acc, seconds) row per dataset
 
     for i, name in enumerate(names, 1):
+        if name in done:
+            print(f"\n=== [{i}/{len(names)}] {name}  (already in bank, skipping)")
+            continue
+
         path = os.path.join(datasets_dir, name)
         ds_start = time.perf_counter()
         print(f"\n=== [{i}/{len(names)}] {name} " + "=" * max(0, 40 - len(name)))
@@ -191,20 +206,25 @@ def build(datasets_dir, out_dir, budget_hours, top_k, device, sub_train=None):
         bank.add(name, embedding, metadata["num_classes"], archs)
         summary.append((name, progress["n"], archs[0]["fitness"], ds_time))
 
+        # save after every dataset so a crash/disconnect never loses finished work
+        bank.finalize()
+        bank.save(out_dir)
+        print(f"  saved progress: {len(bank.entries)} datasets in {bank_path}")
+
     if not bank.entries:
         print("\nno datasets produced entries - nothing to save")
         return
 
-    bank.finalize()
-    bank.save(out_dir)
-
     # closing recap so a long run ends with something readable
     print("\n" + "=" * 52)
-    print(f"built bank with {len(bank.entries)} datasets in {fmt_time(time.perf_counter() - run_start)}")
-    print(f"{'dataset':<16}{'archs':>7}{'best acc':>10}{'time':>9}")
-    for name, n, best, secs in summary:
-        print(f"{name:<16}{n:>7}{best:>10.3f}{fmt_time(secs):>9}")
-    print(f"saved to {out_dir}/bank.json")
+    print(f"bank has {len(bank.entries)} datasets, run took {fmt_time(time.perf_counter() - run_start)}")
+    if summary:
+        print(f"{'dataset':<16}{'archs':>7}{'best acc':>10}{'time':>9}")
+        for name, n, best, secs in summary:
+            print(f"{name:<16}{n:>7}{best:>10.3f}{fmt_time(secs):>9}")
+    else:
+        print("(nothing new built - everything was already in the bank)")
+    print(f"saved to {bank_path}")
 
 
 def main():
@@ -219,12 +239,15 @@ def main():
                    help="cap training samples per dataset (for laptop test runs). "
                         "Note: this also changes the embedding, so leave it off for the real bank")
     p.add_argument("--device", default=None, help="cuda / mps / cpu (auto-detected by default)")
+    p.add_argument("--fresh", action="store_true",
+                   help="ignore any existing bank and rebuild from scratch "
+                        "(default is to resume and only build missing datasets)")
     args = p.parse_args()
 
     device = args.device or pick_device()
     print("using device:", device)
     build(args.datasets_dir, args.out, args.budget_hours, args.top_k, device,
-          sub_train=args.subsample)
+          sub_train=args.subsample, fresh=args.fresh)
 
 
 if __name__ == "__main__":
