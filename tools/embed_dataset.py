@@ -18,7 +18,7 @@ SUBMISSION = os.path.join(HERE, "..", "submission")
 sys.path.insert(0, SUBMISSION)
 
 from data_processor import DataProcessor
-from retrieval.simple_embedding import TaskEmbeddingExtractor, FEATURE_NAMES
+from retrieval.simple_embedding import TrainingDynamicsEmbedder, FEATURE_NAMES
 
 
 def pick_device():
@@ -52,7 +52,7 @@ def main():
     )
     train_loader, _, _ = dp.process()
 
-    extractor = TaskEmbeddingExtractor(
+    extractor = TrainingDynamicsEmbedder(
         train_loader.dataset, metadata["num_classes"],
         metadata["input_shape"][1], device=device,
     )

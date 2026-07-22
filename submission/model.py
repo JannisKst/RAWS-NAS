@@ -3,7 +3,7 @@ import numpy as np
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
-from operations import Zero, Skip, Conv1x1, Conv3x3, AvgPool3x3
+from submission.operations import Zero, Skip, Conv1x1, Conv3x3, AvgPool3x3
 from typing import Optional
 
 NUM_EDGES = 6

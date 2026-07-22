@@ -1,9 +1,10 @@
 import random
 
 import numpy as np
-from model import Architecture, Network, NUM_EDGES, NUM_OPS
+from submission.model import Architecture, Network, NUM_EDGES, NUM_OPS
 import torch
 import torch.nn as nn
+import time
 
 class NAS:
     """
@@ -51,15 +52,20 @@ class NAS:
     """
     def search(self):
         evo = RegularizedEvolution(
-            population_size=50,
-            sample_size=10
+            population_size=30,
+            sample_size=8
         )
 
         # Evaluate initial population (guarding the time budget as we go)
+        print("Starting initial population evaluation", flush=True)
+        counter = 0
         for arch in evo.population:
+            print(counter, flush=True)
+            counter += 1
             if self.clock.check() <= self.search_time_reserve:
                 break
             arch.fitness = self.evaluate(arch)
+        print("Ending initial population evaluation", flush=True)
 
         # Drop any architectures we did not get to evaluate before the budget ran out
         evo.population = [a for a in evo.population if a.fitness is not None]
@@ -114,6 +120,8 @@ class NAS:
         optimizer = torch.optim.SGD(model.parameters(), lr=0.01, momentum=0.9)
         criterion = nn.CrossEntropyLoss()
 
+        best_epoch_acc = 0
+        bad_epochs = 0
         for epoch in range(self.train_epochs):
             if self.clock.check() <= self.search_time_reserve:
                 break
@@ -131,9 +139,21 @@ class NAS:
                 loss.backward()
                 optimizer.step()
 
-        return self.validate(model, key)
+            acc = self.validate(model)
+            if acc > best_epoch_acc + 0.002:
+                best_epoch_acc = acc
+                bad_epochs = 0
+            else:
+                bad_epochs += 1
+            
+            if bad_epochs >= 2:
+                print(f"Stopping early after {epoch+1} epochs")
+                break
+
+        self.cache[key] = best_epoch_acc
+        return best_epoch_acc
     
-    def validate(self, model, key):
+    def validate(self, model):
         """
         Validate model using valid_loader
 
@@ -158,7 +178,6 @@ class NAS:
                 total += y.size(0)
 
         acc = correct / total
-        self.cache[key] = acc
         return acc
 
 
@@ -169,6 +188,7 @@ class RegularizedEvolution:
 
         self.population_size = population_size
         self.sample_size = sample_size
+        self.num_iterations = 0
 
         self.population = [
             Architecture.random()
@@ -185,12 +205,19 @@ class RegularizedEvolution:
         evaluate : Callable
             function that is used to evaluate the architectures model
         """
+        print(f"Starting iteration {self.num_iterations}", flush=True)
+        start = time.perf_counter()
+
         parent = self.select_parent()
         child = self.mutate(parent)
         child.fitness = evaluate(child)
         self.population.append(child)
         if len(self.population) > self.population_size:
             self.population.pop(0)
+        
+        self.num_iterations += 1
+        elapsed = time.perf_counter() - start
+        print(f"Finished iteration in {elapsed:.2f} seconds", flush=True)
         return child
 
     def mutate(self, parent):

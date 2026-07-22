@@ -1,7 +1,7 @@
 import numpy as np
 import torch
 import torch.nn as nn
-from torch.utils.data import DataLoader
+from submission.retrieval.abstract_embedder import AbstractEmbedder
 
 
 # order of the values in the embedding vector - handy when debugging or plotting
@@ -39,7 +39,7 @@ class ProbeCNN(nn.Module):
         return self.classifier(x)
 
 
-class TaskEmbeddingExtractor:
+class TrainingDynamicsEmbedder(AbstractEmbedder):
     """
     Turns a dataset into a fixed-length vector describing it. Two parts:
       - cheap structural stats (size, #classes, how balanced the labels are)
@@ -48,42 +48,26 @@ class TaskEmbeddingExtractor:
     Everything is seeded so the same dataset always maps to the same embedding,
     otherwise comparing two datasets would be meaningless.
     """
-
-    def __init__(self, dataset, num_classes, in_channels=3, device="cpu", seed=42):
-        self.dataset = dataset
-        self.num_classes = num_classes
-        self.in_channels = in_channels
-        self.device = device
-        self.seed = seed
-
     def build(self, epochs=3, lr=1e-3, batch_size=64):
+        self._validate_dataset()
+        self._set_seed()
+
         stats = self._structural_stats()
         dyn = self._probe_dynamics(epochs, lr, batch_size)
         return np.concatenate([stats, dyn]).astype(np.float32)
-
-    def _structural_stats(self):
-        n = len(self.dataset)
-
-        # sample a subset of labels to estimate class balance without reading everything
-        rng = np.random.default_rng(self.seed)
-        idx = rng.choice(n, min(1000, n), replace=False)
-        labels = np.array([int(self.dataset[i][1]) for i in idx])
-
-        counts = np.bincount(labels, minlength=self.num_classes)
-        p = counts / counts.sum()
-        entropy = -np.sum(p * np.log(p + 1e-8))  # high = balanced, low = skewed
-
-        return np.array([n, self.num_classes, entropy], dtype=np.float32)
+    
+    def _build_model(self):
+        return ProbeCNN(self.in_channels, self.num_classes).to(self.device)
 
     def _probe_dynamics(self, epochs, lr, batch_size):
         # fully deterministic run so embeddings are comparable across datasets
         torch.manual_seed(self.seed)
         np.random.seed(self.seed)
 
-        model = ProbeCNN(self.in_channels, self.num_classes).to(self.device)
+        model = self._build_model()
         optimizer = torch.optim.Adam(model.parameters(), lr=lr)
         criterion = nn.CrossEntropyLoss()
-        loader = DataLoader(self.dataset, batch_size=batch_size, shuffle=True)
+        loader = self._get_loader(batch_size)
 
         losses, grad_norms = [], []
         model.train()

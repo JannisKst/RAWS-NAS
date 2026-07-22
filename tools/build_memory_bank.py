@@ -16,22 +16,24 @@ This trains a lot of small models, so run it on a machine with a proper GPU
 """
 import argparse
 import json
-import os
 import sys
+import os
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, ROOT)
+
 import time
 
 import numpy as np
 import torch
 
-# make the submission modules importable (nas, data_processor, retrieval, ...)
-HERE = os.path.dirname(os.path.abspath(__file__))
-SUBMISSION = os.path.join(HERE, "..", "submission")
-sys.path.insert(0, SUBMISSION)
-
-from data_processor import DataProcessor
-from nas import NAS
-from retrieval.simple_embedding import TaskEmbeddingExtractor, FEATURE_NAMES
-from retrieval.memory_bank import MemoryBank
+from submission.data_processor import DataProcessor
+from submission.nas import NAS
+from submission.retrieval.simple_embedding import TrainingDynamicsEmbedder
+from submission.retrieval.simple_embedding import FEATURE_NAMES as FN_simple
+from submission.retrieval.task2vec_embedding import Task2VecEmbedder
+from submission.retrieval.task2vec_embedding import FEATURE_NAMES as FN_task2vec
+from submission.retrieval.memory_bank import MemoryBank
 
 
 class Clock:
@@ -118,19 +120,43 @@ def attach_progress(nas, clock, every=10):
     nas.evaluate = wrapped
     return state
 
+def get_embedders():
+    return {
+        "simple": (TrainingDynamicsEmbedder, FN_simple),
+        "task2vec": (Task2VecEmbedder, FN_task2vec),
+    }
+    
+def check_loaded_bank(bank, embedder_str, dist_metric):
+    if bank.embedder_str != embedder_str:
+        raise ValueError(
+            f"Bank was built with '{bank.embedder_str}', "
+            f"not '{embedder_str}'."
+        )
+
+    if bank.dist_metric != dist_metric:
+        raise ValueError(
+            f"Bank uses '{bank.dist_metric}' distance, "
+            f"not '{dist_metric}'."
+        )
+
 
 def build(datasets_dir, out_dir, budget_hours, top_k, device, sub_train=None, fresh=False):
     # Resume support: if a bank is already there we keep its datasets and only
     # build the missing ones. Colab sessions drop a lot, so we don't want to
     # redo hours of work just because we got disconnected. --fresh starts over.
-    bank_path = os.path.join(out_dir, "bank.json")
+    embedders = get_embedders()
+    feature_names = {
+        name: fn 
+        for name, (_, fn) in embedders.items()
+    }
+
+    bank_path = os.path.join(out_dir, "bank.npz")
     if os.path.exists(bank_path) and not fresh:
-        bank = MemoryBank.load(out_dir)
-        bank.feature_names = FEATURE_NAMES
+        bank = MemoryBank.load(bank_path)
         done = {e["codename"] for e in bank.entries}
         print(f"resuming from {bank_path} - already have: {sorted(done)}")
     else:
-        bank = MemoryBank(feature_names=FEATURE_NAMES)
+        bank = MemoryBank(feature_names=feature_names)
         done = set()
 
     # the builder walks every dataset folder, not just ones named "dataset_*",
@@ -176,13 +202,20 @@ def build(datasets_dir, out_dir, budget_hours, top_k, device, sub_train=None, fr
         print("  [1/2] embedding dataset ...", flush=True)
         t0 = time.perf_counter()
         in_channels = metadata["input_shape"][1]
-        extractor = TaskEmbeddingExtractor(
-            train_loader.dataset, metadata["num_classes"], in_channels, device=device
-        )
-        embedding = extractor.build()
+
+        embeddings = {}
+        for name, (EmbedderClass, _) in embedders.items():
+            print(f"  building {name} embedding...")
+            extractor = EmbedderClass(
+                train_loader.dataset,
+                metadata["num_classes"],
+                in_channels,
+                device=device,
+            )
+            embeddings[name] = extractor.build()
+            print(f"  {name} embedding size:", len(embeddings[name]))
+        
         print(f"        done in {fmt_time(time.perf_counter() - t0)}")
-        for fname, val in zip(FEATURE_NAMES, embedding):
-            print(f"          {fname:<14} {val:.3f}")
 
         # 2) search, then keep the best architectures it found
         print(f"  [2/2] searching architectures (~{budget_hours}h budget) ...", flush=True)
@@ -203,12 +236,12 @@ def build(datasets_dir, out_dir, budget_hours, top_k, device, sub_train=None, fr
             print(f"          {a['genes']} -> {a['fitness']:.3f}")
         print(f"  finished {name} in {fmt_time(ds_time)}")
 
-        bank.add(name, embedding, metadata["num_classes"], archs)
+        bank.add(name, embeddings, metadata["num_classes"], archs)
         summary.append((name, progress["n"], archs[0]["fitness"], ds_time))
 
         # save after every dataset so a crash/disconnect never loses finished work
         bank.finalize()
-        bank.save(out_dir)
+        bank.save(bank_path)
         print(f"  saved progress: {len(bank.entries)} datasets in {bank_path}")
 
     if not bank.entries:
@@ -246,8 +279,8 @@ def main():
 
     device = args.device or pick_device()
     print("using device:", device)
-    build(args.datasets_dir, args.out, args.budget_hours, args.top_k, device,
-          sub_train=args.subsample, fresh=args.fresh)
+    build(args.datasets_dir, args.out, args.budget_hours, args.top_k, device, 
+            sub_train=args.subsample, fresh=args.fresh)
 
 
 if __name__ == "__main__":

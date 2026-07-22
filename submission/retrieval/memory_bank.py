@@ -6,88 +6,216 @@ import numpy as np
 
 class MemoryBank:
     """
-    Stores, per dataset, its embedding together with the top architectures NAS
-    found on it. This is the thing the online phase loads to warm-start: embed
-    the new dataset, retrieve the nearest stored datasets, and seed the search
-    with their architectures.
+    Stores dataset representations and the architectures found by NAS.
 
-    Everything goes into a single human-readable bank.json - it stays small
-    (just embeddings + 6-int genotypes) so we can commit it next to the code.
+    Each dataset has:
+        - one or more embeddings (e.g. simple, task2vec)
+        - top-k architectures discovered by NAS
+
+    Retrieval chooses:
+        - which embedding space to use
+        - which distance metric to use
+
+    The expensive NAS search is therefore independent of retrieval choices.
     """
 
     def __init__(self, feature_names=None):
-        self.feature_names = feature_names
+        self.feature_names = feature_names or {}
         self.entries = []      # one record per dataset
-        self.mean = None       # z-score stats fit over the whole bank
-        self.std = None
 
-    def add(self, codename, embedding, num_classes, architectures):
-        # architectures: list of {"genes": [6 ints], "fitness": float}
+        # normalization statistics per embedding type
+        #
+        # {
+        #   "simple": {
+        #       "mean": [...],
+        #       "std": [...]
+        #   },
+        #   "task2vec": {
+        #       "mean": [...],
+        #       "std": [...]
+        #   }
+        # }
+        self.statistics = {}
+
+    def add(self, codename, embeddings, num_classes, architectures):
+        """
+        embeddings:
+            {
+                "simple": np.array([...]),
+                "task2vec": np.array([...])
+            }
+
+        architectures:
+            [
+                {
+                    "genes": [...],
+                    "fitness": float
+                }
+            ]
+        """
+        # check dimensions against existing datasets
+        if self.entries:
+            previous = self.entries[0]["embeddings"]
+            for name, embedding in embeddings.items():
+                if name not in previous:
+                    raise ValueError(
+                        f"Embedding '{name}' missing from existing bank"
+                    )
+                if len(embedding) != len(previous[name]):
+                    raise ValueError(
+                        f"Embedding dimension mismatch for '{name}'. "
+                        f"Expected {len(previous[name])}, got {len(embedding)}"
+                    )
+
         self.entries.append({
             "codename": codename,
             "num_classes": int(num_classes),
-            "embedding": [float(v) for v in embedding],
+            "embeddings": {
+                name: [
+                    float(v)
+                    for v in embedding
+                ]
+                for name, embedding in embeddings.items()
+            },
             "architectures": architectures,
         })
 
     def finalize(self):
-        # normalise per feature, otherwise big-scale features (num_samples) would
-        # dominate the distance and retrieval becomes "nearest by dataset size"
-        X = np.array([e["embedding"] for e in self.entries], dtype=np.float64)
-        self.mean = X.mean(axis=0)
-        self.std = X.std(axis=0) + 1e-8
+        """
+        Compute z-score statistics independently for every embedding type.
+        """
+        self.statistics = {}
+        if not self.entries:
+            return self
+        
+        embedding_names = self.entries[0]["embeddings"].keys()
+        for name in embedding_names:
+            X = np.array(
+                [entry["embeddings"][name] for entry in self.entries],
+                dtype=np.float64,
+            )
+            self.statistics[name] = {
+                "mean": X.mean(axis=0),
+                "std": X.std(axis=0) + 1e-8,
+            }
+        
         return self
 
     def save(self, path):
-        os.makedirs(path, exist_ok=True)
-        blob = {
-            "feature_names": self.feature_names,
-            "mean": None if self.mean is None else self.mean.tolist(),
-            "std": None if self.std is None else self.std.tolist(),
-            "entries": self.entries,
-        }
-        with open(os.path.join(path, "bank.json"), "w") as f:
-            json.dump(blob, f, indent=2)
+        directory = os.path.dirname(path)
+        if directory:
+            os.makedirs(directory, exist_ok=True)
+        
+        np.savez_compressed(
+            path,
+            feature_names=self.feature_names,
+            statistics=self.statistics,
+            entries=self.entries,
+        )
 
     @classmethod
     def load(cls, path):
-        with open(os.path.join(path, "bank.json")) as f:
-            blob = json.load(f)
-        bank = cls(feature_names=blob.get("feature_names"))
-        bank.entries = blob["entries"]
-        bank.mean = None if blob["mean"] is None else np.array(blob["mean"])
-        bank.std = None if blob["std"] is None else np.array(blob["std"])
+        data = np.load(path, allow_pickle=True)
+
+        bank = cls(feature_names=data["feature_names"].item())
+        bank.statistics = data["statistics"].item()
+        bank.entries = data["entries"].tolist()
+
         return bank
 
-    def _normalise(self, embedding):
+    def _normalise(self, embedding, embedder):
         emb = np.asarray(embedding, dtype=np.float64)
-        if self.mean is None:
+
+        if embedder not in self.statistics:
             return emb
-        return (emb - self.mean) / self.std
 
-    def retrieve(self, query_embedding, k=3, exclude=None):
-        """
-        Return the architectures of the k nearest datasets to the query, plus the
-        codenames we retrieved from.
+        stats = self.statistics[embedder]
 
-        exclude: codename(s) to skip. Used for leave-one-out evaluation so we
-        never warm-start a dataset using architectures found on itself.
+        return (emb - stats["mean"]) / stats["std"]
+
+    def retrieve(
+        self,
+        query_embedding,
+        embedder="simple",
+        metric="cosine",
+        k=3,
+        exclude=None,
+    ):
         """
+        Retrieve architectures from the nearest datasets.
+
+        Parameters
+        ----------
+        query_embedding:
+            embedding of the new dataset
+
+        embedder:
+            embedding space to search in:
+            "simple", "task2vec", ...
+
+        metric:
+            "cosine" or "euclidean"
+
+        k:
+            number of neighbours
+
+        exclude:
+            datasets to ignore (used for leave-one-out testing)
+        """
+
         if isinstance(exclude, str):
             exclude = {exclude}
         exclude = set(exclude or [])
 
-        q = self._normalise(query_embedding)
-        scored = []
-        for e in self.entries:
-            if e["codename"] in exclude:
-                continue
-            dist = np.linalg.norm(self._normalise(e["embedding"]) - q)
-            scored.append((dist, e))
-        scored.sort(key=lambda t: t[0])
+        self._check_embedding_size(query_embedding, embedder)
+        query = self._normalise(query_embedding, embedder)
 
+        scored = []
+        for entry in self.entries:
+            if entry["codename"] in exclude:
+                continue
+            candidate = self._normalise(entry["embeddings"][embedder], embedder)
+            distance = self._distance(query, candidate, metric)
+            scored.append((distance, entry))
+
+        scored.sort(
+            key=lambda x: x[0]
+        )
         neighbours = scored[:k]
-        archs = []
-        for _, e in neighbours:
-            archs.extend(e["architectures"])
-        return archs, [e["codename"] for _, e in neighbours]
+
+        architectures = []
+        for _, entry in neighbours:
+            architectures.extend(entry["architectures"])
+        
+        return (
+            architectures,
+            [entry["codename"] for _, entry in neighbours],
+        )
+    
+    def _distance(self, x, y, metric):
+        if metric == "euclidean":
+            return np.linalg.norm(x - y)
+        elif metric == "cosine":
+            denom = (np.linalg.norm(x) * np.linalg.norm(y))
+
+            if denom < 1e-12:
+                return 1.0
+
+            cosine = (np.dot(x, y) / denom)
+            return 1.0 - cosine
+        else:
+            raise ValueError(
+                f"Unknown distance metric '{metric}'"
+            )
+        
+    def _check_embedding_size(self, embedding, embedder):
+        if embedder not in self.statistics:
+            return
+
+        expected = len(self.statistics[embedder]["mean"])
+
+        if len(embedding) != expected:
+            raise ValueError(
+                f"Embedding dimension mismatch for '{embedder}'. "
+                f"Expected {expected}, got {len(embedding)}"
+            )
