@@ -219,3 +219,32 @@ class MemoryBank:
                 f"Embedding dimension mismatch for '{embedder}'. "
                 f"Expected {expected}, got {len(embedding)}"
             )
+
+    def summary(self):
+        print("=" * 70)
+        print("Memory Bank")
+        print("=" * 70)
+        print(f"Datasets: {len(self.entries)}")
+        print(f"Embedders: {list(self.statistics.keys())}")
+
+        print("\nEmbedding dimensions:")
+        for name, stats in self.statistics.items():
+            print(f"  {name:10} {len(stats['mean'])}")
+
+        print("\nFeature names:")
+        for name, features in self.feature_names.items():
+            print(f"  {name}:")
+            for feature in features:
+                print(f"    - {feature}")
+
+        print("\nDatasets:")
+        for entry in self.entries:
+            print(
+                f"  {entry['codename']:15}"
+                f" classes={entry['num_classes']:2}"
+                f" architectures:"
+            )
+            for arch in entry["architectures"]:
+                print(arch)
+
+        print("=" * 70)

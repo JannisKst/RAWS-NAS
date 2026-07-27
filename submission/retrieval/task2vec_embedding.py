@@ -7,7 +7,6 @@ from torch.utils.data import Dataset
 from torchvision import transforms
 import torchvision
 
-from torchvision.models import ResNet18_Weights
 from submission.retrieval.abstract_embedder import AbstractEmbedder
 
 
@@ -18,44 +17,66 @@ FEATURE_NAMES = [
     "task2vec_embedding",
 ]
 
-class EnsureRGB:
-    def __call__(self, x):
-        if x.shape[0] == 1:
-            x = x.repeat(3, 1, 1)
+class ChannelAdapter(nn.Module):
+    """
+    Projects arbitrary input channels to 3 channels for ResNet18.
+    """
 
-        return x
+    def __init__(self, in_channels):
+        super().__init__()
+        self.conv = nn.Conv2d(
+            in_channels,
+            3,
+            kernel_size=1,
+            bias=False,
+        )
+
+    def forward(self, x):
+        return self.conv(x)
 
 class Task2VecDataset(Dataset):
     """
     Dataset wrapper that applies the preprocessing required by ResNet18.
     """
-
     def __init__(self, dataset):
         self.dataset = dataset
 
-        self.transform = transforms.Compose([
-            transforms.Resize((224, 224)),
-            EnsureRGB(),
-            transforms.Normalize(
-                mean=[0.485, 0.456, 0.406],
-                std=[0.229, 0.224, 0.225]
-            )
-        ])
+        self.transform = transforms.Resize((224,224))
 
     def __len__(self):
         return len(self.dataset)
 
     def __getitem__(self, idx):
-
         x, y = self.dataset[idx]
 
         if not torch.is_tensor(x):
-            x = transforms.toTensor()(x)
+            x = transforms.ToTensor()(x)
+        
+        if x.max() > 1:
+            x = x / 255.0
 
         x = self.transform(x)
 
         return x, y
 
+class ImageNetNormalize(nn.Module):
+    def __init__(self):
+        super().__init__()
+
+        self.register_buffer(
+            "mean",
+            torch.tensor([0.485, 0.456, 0.406])
+            .view(1,3,1,1)
+        )
+
+        self.register_buffer(
+            "std",
+            torch.tensor([0.229,0.224,0.225])
+            .view(1,3,1,1)
+        )
+
+    def forward(self, x):
+        return (x - self.mean) / self.std
 
 class Task2VecEmbedder(AbstractEmbedder):
     """
@@ -105,12 +126,6 @@ class Task2VecEmbedder(AbstractEmbedder):
                 "Expected image tensor [C,H,W]"
             )
 
-        if x.shape[0] != 3:
-            raise ValueError(
-                "Task2Vec requires 3 channels. "
-                "Apply RGB conversion before creating the dataset."
-            )
-
         if x.shape[1] != 224 or x.shape[2] != 224:
             raise ValueError(
                 "Task2Vec requires 224x224 images."
@@ -118,7 +133,7 @@ class Task2VecEmbedder(AbstractEmbedder):
 
     def build(
         self,
-        epochs=2,
+        epochs=5,
         lr=1e-3,
         batch_size=64,
     ):
@@ -148,19 +163,28 @@ class Task2VecEmbedder(AbstractEmbedder):
 
     # model
     def _build_model(self):
-        model = torchvision.models.resnet18(weights=None)
+        adapter = ChannelAdapter(self.in_channels)
+
+        backbone = torchvision.models.resnet18(weights=None)
+
         path = Path(__file__).parent / "pretrained" / "resnet18-f37072fd.pth"
         state = torch.load(path, map_location=self.device)
-        model.load_state_dict(state)
-        # freeze backbone
-        for p in model.parameters():
+        backbone.load_state_dict(state)
+
+        for p in backbone.parameters():
             p.requires_grad = False
 
-        # replace classifier
-        model.fc = nn.Linear(
-            model.fc.in_features,
+        backbone.fc = nn.Linear(
+            backbone.fc.in_features,
             self.num_classes,
         )
+
+        model = nn.Sequential(
+            adapter,
+            ImageNetNormalize(),
+            backbone,
+        )
+
         return model.to(self.device)
 
     # classifier adaptation
@@ -173,11 +197,16 @@ class Task2VecEmbedder(AbstractEmbedder):
     ):
         loader = self._get_loader(batch_size)
         optimizer = torch.optim.Adam(
-            model.fc.parameters(),
+            list(model[0].parameters()) +
+            list(model[2].fc.parameters()),
             lr=lr,
         )
         criterion = nn.CrossEntropyLoss()
         model.train()
+
+        model[2].eval()
+        model[2].fc.train()
+        model[0].train()
 
         for _ in range(epochs):
 
@@ -209,7 +238,8 @@ class Task2VecEmbedder(AbstractEmbedder):
         for p in model.parameters():
             p.requires_grad = False
 
-        for p in model.layer4.parameters():
+        resnet = model[-1]
+        for p in resnet.layer4.parameters():
             p.requires_grad = True
 
         loader = self._get_loader(batch_size)
@@ -217,7 +247,7 @@ class Task2VecEmbedder(AbstractEmbedder):
         criterion = nn.CrossEntropyLoss()
 
         fisher = {}
-        for name, param in model.layer4.named_parameters():
+        for name, param in resnet.layer4.named_parameters():
 
             fisher[name] = torch.zeros_like(param)
 
@@ -237,7 +267,7 @@ class Task2VecEmbedder(AbstractEmbedder):
             )
             loss.backward()
 
-            for name, param in model.layer4.named_parameters():
+            for name, param in resnet.layer4.named_parameters():
                 if param.grad is None:
                     continue
                 fisher[name] += param.grad.detach().pow(2)

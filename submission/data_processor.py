@@ -1,6 +1,7 @@
 import torch
 import torchvision.transforms as transforms
 import numpy as np
+from sklearn.model_selection import train_test_split
 from torch.utils.data import TensorDataset, DataLoader
 
 class DataProcessor:
@@ -23,7 +24,7 @@ class DataProcessor:
     You can modify or add anything into the metadata that you wish, if you want to pass messages between your classes
 
     """
-    def __init__(self, train_x, train_y, valid_x, valid_y, test_x, metadata, clock):
+    def __init__(self, train_x, train_y, valid_x, valid_y, test_x, metadata, clock, search_mode=False):
         self.train_x = train_x
         self.train_y = train_y
         self.valid_x = valid_x
@@ -31,6 +32,7 @@ class DataProcessor:
         self.test_x = test_x
         self.metadata = metadata
         self.clock = clock
+        self.search_mode=search_mode
 
         # Pick the batch size based on how big the images are (and how much VRAM
         # we actually have), instead of hardcoding 64. Big/high-res datasets get
@@ -77,6 +79,8 @@ class DataProcessor:
     Here, you can do whatever you want to the input data to process it for your NAS algorithm and training functions
     """
     def process(self):
+
+        self._prepare_search_data()
         # Per-channel normalisation using training-set statistics only, so no
         # information from the validation/test splits leaks into preprocessing.
         train_x = self.train_x.astype(np.float32)
@@ -119,3 +123,57 @@ class DataProcessor:
         )
 
         return train_loader, valid_loader, test_loader
+
+    def _prepare_search_data(self):
+
+        if not self.search_mode:
+            return
+
+        # -------------------------
+        # Subsample training data
+        # -------------------------
+        max_samples = min(20000, len(self.train_y))
+
+        if len(self.train_x) > max_samples:
+            indices, _ = train_test_split(
+                np.arange(len(self.train_y)),
+                train_size=max_samples,
+                stratify=self.train_y,
+            )
+
+            self.train_x = self.train_x[indices]
+            self.train_y = self.train_y[indices]
+
+
+        # -------------------------
+        # Resize large images
+        # -------------------------
+        _, c, h, w = self.metadata["input_shape"]
+
+        max_dim = max(h, w)
+        if max_dim > 64:
+
+            target_size = None
+            if max_dim > 128:
+                target_size = 96
+            elif max_dim > 64:
+                target_size = 64
+
+            if target_size is not None:
+                resize = transforms.Resize(
+                    (target_size, target_size),
+                    interpolation=transforms.InterpolationMode.BILINEAR,
+                    antialias=True,
+                )
+
+            def resize_images(x):
+
+                x = torch.from_numpy(
+                    x.astype(np.float32)
+                )
+
+                return resize(x)
+
+            self.train_x = resize_images(self.train_x).numpy()
+            self.valid_x = resize_images(self.valid_x).numpy()
+            self.test_x = resize_images(self.test_x).numpy()

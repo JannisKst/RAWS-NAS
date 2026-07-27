@@ -9,9 +9,9 @@
 #SBATCH --error=logs/bank_%A_%a.err
 
 
-module load cuda
+module load CUDA/12.6.0
 
-source ~/miniconda3/etc/profile.d/conda.sh
+source $(conda info --base)/etc/profile.d/conda.sh
 conda activate nas
 
 
@@ -43,7 +43,8 @@ echo "================================"
 
 python tools/build_memory_bank.py \
     --datasets-dir datasets \
-    --budget-hours 3 \
-    --top-k 10 \
+    --dataset-name $DATASET \
+    --budget-hours 5 \
+    --top-k 20 \
     --device cuda \
     --out partial_banks/$DATASET

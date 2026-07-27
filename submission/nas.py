@@ -24,7 +24,7 @@ class NAS:
         You can modify or add anything into the metadata that you wish,
         if you want to pass messages between your classes,
     """
-    def __init__(self, train_loader, valid_loader, metadata, clock):
+    def __init__(self, train_loader, valid_loader, metadata, clock, search_time_reserve=0.3):
         self.train_loader = train_loader
         self.valid_loader = valid_loader
         self.metadata = metadata
@@ -32,7 +32,7 @@ class NAS:
 
         self.cache = {}
         self.device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-        self.train_epochs = 5
+        self.train_epochs = 10
 
         # Model shape derived from dataset metadata.
         self.num_classes = metadata["num_classes"]
@@ -40,8 +40,7 @@ class NAS:
 
         # Fraction of the remaining time budget to reserve for the final
         # Trainer stage; search stops once this reserve is reached.
-        self.search_time_reserve = 0.3 * self.clock.check()
-
+        self.search_time_reserve = search_time_reserve * self.clock.check()
 
     """
     ====================================================================================================================
@@ -122,6 +121,7 @@ class NAS:
 
         best_epoch_acc = 0
         bad_epochs = 0
+        min_epochs = 4
         for epoch in range(self.train_epochs):
             if self.clock.check() <= self.search_time_reserve:
                 break
@@ -146,7 +146,7 @@ class NAS:
             else:
                 bad_epochs += 1
             
-            if bad_epochs >= 2:
+            if bad_epochs >= 2 and epoch >= min_epochs:
                 print(f"Stopping early after {epoch+1} epochs")
                 break
 
@@ -205,9 +205,6 @@ class RegularizedEvolution:
         evaluate : Callable
             function that is used to evaluate the architectures model
         """
-        print(f"Starting iteration {self.num_iterations}", flush=True)
-        start = time.perf_counter()
-
         parent = self.select_parent()
         child = self.mutate(parent)
         child.fitness = evaluate(child)
@@ -216,8 +213,6 @@ class RegularizedEvolution:
             self.population.pop(0)
         
         self.num_iterations += 1
-        elapsed = time.perf_counter() - start
-        print(f"Finished iteration in {elapsed:.2f} seconds", flush=True)
         return child
 
     def mutate(self, parent):

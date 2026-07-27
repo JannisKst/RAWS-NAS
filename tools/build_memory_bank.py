@@ -35,7 +35,6 @@ from submission.retrieval.task2vec_embedding import Task2VecEmbedder
 from submission.retrieval.task2vec_embedding import FEATURE_NAMES as FN_task2vec
 from submission.retrieval.memory_bank import MemoryBank
 
-
 class Clock:
     """Same countdown clock the competition harness uses, minus the extras."""
 
@@ -140,7 +139,7 @@ def check_loaded_bank(bank, embedder_str, dist_metric):
         )
 
 
-def build(datasets_dir, out_dir, budget_hours, top_k, device, sub_train=None, fresh=False):
+def build(datasets_dir, out_dir, budget_hours, top_k, device, dataset_name=None, sub_train=None, fresh=False):
     # Resume support: if a bank is already there we keep its datasets and only
     # build the missing ones. Colab sessions drop a lot, so we don't want to
     # redo hours of work just because we got disconnected. --fresh starts over.
@@ -178,6 +177,10 @@ def build(datasets_dir, out_dir, budget_hours, top_k, device, sub_train=None, fr
             print(f"\n=== [{i}/{len(names)}] {name}  (already in bank, skipping)")
             continue
 
+        if dataset_name is not None and name != dataset_name:
+            print(f"found {name} searched for {dataset_name}", flush=True)
+            continue
+
         path = os.path.join(datasets_dir, name)
         ds_start = time.perf_counter()
         print(f"\n=== [{i}/{len(names)}] {name} " + "=" * max(0, 40 - len(name)))
@@ -194,9 +197,9 @@ def build(datasets_dir, out_dir, budget_hours, top_k, device, sub_train=None, fr
             print(f"  subsampled train {before} -> {len(train_x)}")
 
         # build loaders the same way the online pipeline does
-        dp = DataProcessor(train_x, train_y, valid_x, valid_y, test_x,
-                           metadata, Clock(budget_hours))
-        train_loader, valid_loader, _ = dp.process()
+        dp_embedding = DataProcessor(train_x, train_y, valid_x, valid_y, test_x,
+                           metadata, Clock(budget_hours), search_mode=False)
+        train_loader, valid_loader, _ = dp_embedding.process()
 
         # 1) embed the dataset
         print("  [1/2] embedding dataset ...", flush=True)
@@ -204,22 +207,26 @@ def build(datasets_dir, out_dir, budget_hours, top_k, device, sub_train=None, fr
         in_channels = metadata["input_shape"][1]
 
         embeddings = {}
-        for name, (EmbedderClass, _) in embedders.items():
-            print(f"  building {name} embedding...")
+        for embedder_name, (EmbedderClass, _) in embedders.items():
+            print(f"  building {embedder_name} embedding...")
             extractor = EmbedderClass(
                 train_loader.dataset,
                 metadata["num_classes"],
                 in_channels,
                 device=device,
             )
-            embeddings[name] = extractor.build()
-            print(f"  {name} embedding size:", len(embeddings[name]))
+            embeddings[embedder_name] = extractor.build()
+            print(f"  {embedder_name} embedding size:", len(embeddings[embedder_name]))
         
         print(f"        done in {fmt_time(time.perf_counter() - t0)}")
 
         # 2) search, then keep the best architectures it found
         print(f"  [2/2] searching architectures (~{budget_hours}h budget) ...", flush=True)
-        nas = NAS(train_loader, valid_loader, metadata, Clock(budget_hours))
+        dp_search = DataProcessor(train_x, train_y, valid_x, valid_y, test_x,
+                           metadata, Clock(budget_hours), search_mode=True)
+        train_loader, valid_loader, _ = dp_search.process()
+
+        nas = NAS(train_loader, valid_loader, metadata, Clock(budget_hours), search_time_reserve=0.05)
         nas.device = torch.device(device)   # nas defaults to cuda/cpu; respect our choice
         progress = attach_progress(nas, nas.clock)
         nas.search()
@@ -275,11 +282,12 @@ def main():
     p.add_argument("--fresh", action="store_true",
                    help="ignore any existing bank and rebuild from scratch "
                         "(default is to resume and only build missing datasets)")
+    p.add_argument("--dataset-name", default=None)
     args = p.parse_args()
 
     device = args.device or pick_device()
     print("using device:", device)
-    build(args.datasets_dir, args.out, args.budget_hours, args.top_k, device, 
+    build(args.datasets_dir, args.out, args.budget_hours, args.top_k, device, dataset_name=args.dataset_name,
             sub_train=args.subsample, fresh=args.fresh)
 
 
