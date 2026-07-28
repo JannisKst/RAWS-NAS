@@ -7,7 +7,7 @@ from torch.utils.data import Dataset
 from torchvision import transforms
 import torchvision
 
-from submission.retrieval.abstract_embedder import AbstractEmbedder
+from retrieval.abstract_embedder import AbstractEmbedder
 
 
 FEATURE_NAMES = [
@@ -156,7 +156,7 @@ class Task2VecEmbedder(AbstractEmbedder):
 
         embedding = self._pool_fisher(fisher)
 
-        if self.device.startswith("cuda"):
+        if str(self.device).startswith("cuda"):
             torch.cuda.empty_cache()
 
         return np.concatenate([stats, embedding]).astype(np.float32)

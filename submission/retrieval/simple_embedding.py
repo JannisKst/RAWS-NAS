@@ -1,7 +1,7 @@
 import numpy as np
 import torch
 import torch.nn as nn
-from submission.retrieval.abstract_embedder import AbstractEmbedder
+from retrieval.abstract_embedder import AbstractEmbedder
 
 
 # order of the values in the embedding vector - handy when debugging or plotting

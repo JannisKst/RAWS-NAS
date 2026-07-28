@@ -2,22 +2,13 @@ import numpy as np
 
 from pathlib import Path
 
-print("hello")
-
 import sys
 import os
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, ROOT)
 
-print("hello2")
-
-print("before torch")
 import torch
-print("after torch")
-
-print("before torchvision")
 import torchvision
-print("after torchvision")
 
 from submission.retrieval.memory_bank import MemoryBank
 
@@ -40,7 +31,6 @@ from submission.retrieval.simple_embedding import FEATURE_NAMES as FN_simple
 from submission.retrieval.task2vec_embedding import Task2VecEmbedder
 from submission.retrieval.task2vec_embedding import FEATURE_NAMES as FN_task2vec
 
-print("hello3")
 
 def get_embedders():
     return {

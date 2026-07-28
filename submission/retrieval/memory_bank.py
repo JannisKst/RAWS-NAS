@@ -185,11 +185,12 @@ class MemoryBank:
 
         architectures = []
         for _, entry in neighbours:
-            architectures.extend(entry["architectures"])
+            architectures.append(entry["architectures"])
         
         return (
             architectures,
             [entry["codename"] for _, entry in neighbours],
+            [float(d) for d, _ in neighbours]
         )
     
     def _distance(self, x, y, metric):
