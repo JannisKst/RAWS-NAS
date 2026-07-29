@@ -2,6 +2,32 @@ import numpy as np
 import torch
 from torch.utils.data import DataLoader
 from abc import ABC, abstractmethod
+import os
+
+def get_dataset_embedding(
+        dataset_name,
+        embedder,
+        seed,
+        log,
+    ):
+        path= (f"embeddings/{dataset_name}_{embedder.__class__.__name__}_s{seed}.npy")
+        if log:
+            os.makedirs("embeddings", exist_ok=True)
+
+            if os.path.exists(path):
+                print(f"Loading cached embedding: {path}")
+                return np.load(path)
+
+        print(f"Computing embedding:")
+
+        embedding = embedder.build()
+        if log:
+            np.save(
+                path,
+                embedding,
+            )
+
+        return embedding
 
 class AbstractEmbedder(ABC):
 
@@ -38,7 +64,7 @@ class AbstractEmbedder(ABC):
     @abstractmethod
     def build(self, epochs=3, lr=1e-3, batch_size=64):
         raise NotImplementedError
-    
+
     def _structural_stats(self):
         n = len(self.dataset)
 

@@ -5,6 +5,7 @@ from model import Architecture, Network, NUM_EDGES, NUM_OPS
 from retrieval.task2vec_embedding import Task2VecEmbedder
 from retrieval.simple_embedding import TrainingDynamicsEmbedder
 from retrieval.memory_bank import MemoryBank   
+from retrieval.abstract_embedder import get_dataset_embedding
 import torch
 import torch.nn as nn
 import time
@@ -28,7 +29,7 @@ class NAS:
         You can modify or add anything into the metadata that you wish,
         if you want to pass messages between your classes,
     """
-    def __init__(self, train_loader, valid_loader, metadata, clock, search_time_reserve=0.3):
+    def __init__(self, train_loader, valid_loader, metadata, clock):
         self.train_loader = train_loader
         self.valid_loader = valid_loader
         self.metadata = metadata
@@ -52,27 +53,31 @@ class NAS:
         # Model shape derived from dataset metadata.
         self.num_classes = metadata["num_classes"]
         self.input_channels = metadata["input_shape"][1]
+        self.log = metadata.get("log", False)
 
         # Fraction of the remaining time budget to reserve for the final
         # Trainer stage; search stops once this reserve is reached.
-        self.search_time_reserve = search_time_reserve * self.clock.check()
-
-        self.history = {
-            "config": self.compute_config(),
-            "evaluations": [],
-        }
-        self.absolute_start_time = time.perf_counter()
-
-
-    def compute_config(self):
+        self.search_time_reserve = metadata.get("search_time_reserve", 0.3) * self.clock.check()
         self.strategy = self.metadata.get("warmstart_strategy", "task2vec")
         self.random_reserve = self.metadata.get("random_reserve", 5) if self.strategy in ("task2vec", "simple", "random_bank") else None
         self.architecture_selection = self.metadata.get("architecture_selection", "weighted") if self.strategy in ("task2vec", "simple") else None
         self.num_neighbours = self.metadata.get("num_neighbours", 5) if self.strategy in ("task2vec", "simple") else None
         self.archs_per_neighbour = self.metadata.get("archs_per_neighbour", 5) if self.strategy in ("task2vec", "simple") else None
-        self.temperature = self.metadata.get("temperature", 0.02) if self.strategy in ("task2vec", "simple") else None
+        self.temperature = self.metadata.get("temperature", 0.2) if self.strategy in ("task2vec", "simple") else None
 
         self.file_path = self.metadata.get("file_path", f"run_logs/{self.metadata['codename']}_{self.strategy}_WF{self.architecture_selection}.npz")
+
+        if self.log:
+            self.history = {
+                "config": self.compute_config(),
+                "evaluations": [],
+            }
+        self.absolute_start_time = time.perf_counter()
+
+
+    def compute_config(self):
+        if not self.log:
+            return
 
         config = {
             "dataset": self.metadata["codename"],
@@ -157,25 +162,27 @@ class NAS:
                 cached=cached
             )
             generation += 1
+        if self.log:
+            self.history["result"] = {
+                "best_fitness": best.fitness,
+                "best_genes": list(map(int, best.genes)),
+                "num_evaluations": len(self.history["evaluations"]),
+                "elapsed_time": time.perf_counter() - self.absolute_start_time,
+            }
 
-        self.history["result"] = {
-            "best_fitness": best.fitness,
-            "best_genes": list(map(int, best.genes)),
-            "num_evaluations": len(self.history["evaluations"]),
-            "elapsed_time": time.perf_counter() - self.absolute_start_time,
-        }
-
-        os.makedirs(os.path.dirname(self.file_path), exist_ok=True)
-        np.savez(
-            self.file_path,
-            config=np.array([self.history["config"]], dtype=object),
-            evaluations=np.array(self.history["evaluations"], dtype=object),
-            result=np.array([self.history["result"]], dtype=object)
-        )
+            os.makedirs(os.path.dirname(self.file_path), exist_ok=True)
+            np.savez(
+                self.file_path,
+                config=np.array([self.history["config"]], dtype=object),
+                evaluations=np.array(self.history["evaluations"], dtype=object),
+                result=np.array([self.history["result"]], dtype=object)
+            )
 
         return self.build_model(best)
 
     def log_evaluation(self, genes, fitness, best_fitness, elapsed_time, generation, initial_population, cached=False):
+        if not self.log:
+            return
         self.history["evaluations"].append({
             "genes": list(map(int, genes)),
             "fitness": fitness,
@@ -209,10 +216,11 @@ class NAS:
                     in_channels=self.input_channels, 
                     device=self.device
                 )
-            embedding = embedder.build()
+            embedding = get_dataset_embedding(self.metadata["codename"], embedder, embedder.seed, self.log)
             architectures, neighbours, distances = memory_bank.retrieve(embedding, embedder=self.strategy, k=self.num_neighbours)
-            self.history["config"]["neighbours"] = neighbours
-            self.history["config"]["distances"] = distances
+            if self.log:
+                self.history["config"]["neighbours"] = neighbours
+                self.history["config"]["distances"] = distances
             final = []
             for archs in architectures:
                 print(f"Architectures retrieved: {archs}\n")
@@ -359,7 +367,7 @@ class NAS:
 
         best_epoch_acc = 0
         bad_epochs = 0
-        min_epochs = 4
+        min_epochs = 5
         for epoch in range(self.train_epochs):
             if self.clock.check() <= self.search_time_reserve:
                 break
@@ -384,7 +392,7 @@ class NAS:
             else:
                 bad_epochs += 1
             
-            if bad_epochs >= 2 and epoch >= min_epochs:
+            if bad_epochs >= 3 and epoch >= min_epochs:
                 print(f"Stopping early after {epoch+1} epochs")
                 break
 
@@ -453,7 +461,10 @@ class RegularizedEvolution:
 
     def mutate(self, parent):
         """
-        mutates an architecture by changing one value in the genes to a random other value
+        Mutates an architecture by changing one or more values in the genes.
+
+        With probability 10%, two genes are mutated instead of one to improve
+        exploration and avoid premature convergence.
 
         Parameters
         ----------
@@ -466,10 +477,21 @@ class RegularizedEvolution:
             Architecture after mutation
         """
         child = Architecture(genes=parent.genes.copy())
-        edge = np.random.randint(NUM_EDGES)
-        old = child.genes[edge]
-        choices = [i for i in range(NUM_OPS) if i != old]
-        child.genes[edge] = np.random.choice(choices)
+
+        # 10% chance of performing a stronger mutation
+        num_mutations = 2 if np.random.random() < 0.1 else 1
+
+        edges = np.random.choice(
+            NUM_EDGES,
+            size=num_mutations,
+            replace=False,
+        )
+
+        for edge in edges:
+            old = child.genes[edge]
+            choices = [i for i in range(NUM_OPS) if i != old]
+            child.genes[edge] = np.random.choice(choices)
+
         return child
     
     def select_parent(self):

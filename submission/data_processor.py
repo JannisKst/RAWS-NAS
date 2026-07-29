@@ -83,9 +83,9 @@ class DataProcessor:
         self._prepare_search_data()
         # Per-channel normalisation using training-set statistics only, so no
         # information from the validation/test splits leaks into preprocessing.
-        train_x = self.train_x.astype(np.float32)
-        valid_x = self.valid_x.astype(np.float32)
-        test_x = self.test_x.astype(np.float32)
+        train_x = self.train_x.astype(np.float32, copy=False)
+        valid_x = self.valid_x.astype(np.float32, copy=False)
+        test_x = self.test_x.astype(np.float32, copy=False)
 
         # some datasets (e.g. Sudoku) store grayscale images as [N,H,W] without
         # a channel axis - add it back so everything downstream sees [N,C,H,W]
@@ -167,11 +167,9 @@ class DataProcessor:
                 )
 
             def resize_images(x):
-
                 x = torch.from_numpy(
-                    x.astype(np.float32)
+                    x.astype(np.float32, copy=False)
                 )
-
                 return resize(x)
 
             self.train_x = resize_images(self.train_x).numpy()
