@@ -87,6 +87,12 @@ def parse_args():
         help="Enable NAS logging"
     )
 
+    parser.add_argument(
+        "--max_evaluations",
+        type=int,
+        default=1000000,
+    )
+
     return parser.parse_args()
 
 
@@ -204,15 +210,16 @@ def main():
             "search_time_reserve": 0,
             "log": args.log,
             "time_limit_in_hours": args.time_limit_in_hours,
+            "max_evaluations": args.max_evaluations,
             "file_path": (
-                f"{args.output}/"
+                f"{args.output}/v2/"
                 f"{args.dataset}_"
                 f"{args.strategy}_"
                 f"{args.selection}_"
                 f"n{args.num_neighbours}_"
                 f"a{args.archs_per_neighbour}_"
                 f"r{args.random_reserve}_"
-                f"t{args.time_limit_in_hours}_"
+                f"eval{args.max_evaluations}_"
                 f"seed{args.seed}.npz"
             ),
         }

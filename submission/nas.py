@@ -55,6 +55,8 @@ class NAS:
         self.input_channels = metadata["input_shape"][1]
         self.log = metadata.get("log", False)
 
+        self.max_evaluations = metadata.get("max_evaluations", 1000000)
+
         # Fraction of the remaining time budget to reserve for the final
         # Trainer stage; search stops once this reserve is reached.
         self.search_time_reserve = metadata.get("search_time_reserve", 0.3) * self.clock.check()
@@ -115,13 +117,15 @@ class NAS:
         # Evaluate initial population (guarding the time budget as we go)
         print("Starting initial population evaluation", flush=True)
         generation = 1
+        actual_evaluations = 0
         for arch in evo.population:
             start = time.perf_counter()
             print(f"gen: {generation}", flush=True)
-            if self.clock.check() <= self.search_time_reserve:
+            if self.clock.check() <= self.search_time_reserve or actual_evaluations >= self.max_evaluations:
                 break
             if arch.fitness is None:
                 arch.fitness, _ = self.evaluate(arch)
+                actual_evaluations += 1
 
             evaluated = [
                 a.fitness for a in evo.population 
@@ -145,7 +149,7 @@ class NAS:
         best = max(evo.population, key=lambda x: x.fitness)
 
         # Keep evolving while there is time left in the search budget
-        while self.clock.check() > self.search_time_reserve:
+        while self.clock.check() > self.search_time_reserve and actual_evaluations < self.max_evaluations:
             start = time.perf_counter()
             child, cached = evo.step(self.evaluate)
 
@@ -162,6 +166,8 @@ class NAS:
                 cached=cached
             )
             generation += 1
+            if not cached:
+                actual_evaluations += 1
         if self.log:
             self.history["result"] = {
                 "best_fitness": best.fitness,
