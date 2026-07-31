@@ -3,10 +3,11 @@
 #SBATCH --gres=gpu:1
 #SBATCH --cpus-per-task=4
 #SBATCH --mem=32G
-#SBATCH --time=06:20:00
+#SBATCH --time=07:30:00
 #SBATCH --array=0-71
 #SBATCH --output=logs/%x_%A_%a.out
 #SBATCH --error=logs/%x_%A_%a.err
+#SBATCH --exclude=ai-n011
 
 module load CUDA/12.6.0
 
