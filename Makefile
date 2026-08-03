@@ -7,9 +7,21 @@ build:
 	mkdir package
 	mkdir package/predictions
 	mkdir package/datasets
-	rsync -ar --exclude='**/test_y.npy' datasets/* package/datasets/
+	rsync -ar \
+		--exclude='__pycache__' \
+		--exclude='data' \
+		--exclude='test_logs' \
+		--exclude='datasets.py' \
+		--exclude='prepare_datasets.py' \
+		--exclude='run_experiment.py' \
+		--exclude='run_experiment.slurm' \
+		--exclude='test.py' \
+		--exclude='logs' \
+		--exclude='results' \
+		--exclude='README.md' \
+		--exclude='embeddings' \
+		$(submission)/ package/
 	cp -R evaluation/main.py package/main.py
-	cp -R $(submission)/* package
 
 run:
 	cd package; python3 main.py
@@ -29,6 +41,6 @@ clean:
 	rm -Rf package
 
 zip:
-	cd $(submission);  zip -r ../submission.zip *
+	cd package; zip -r ../submission.zip *
 
 all: clean build run score

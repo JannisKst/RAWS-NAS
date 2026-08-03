@@ -131,7 +131,11 @@ def fail_dataset(metadata):
     with open("predictions/{}_stats.pkl".format(metadata['codename']), "wb") as f:
         pkl.dump(run_data, f)
 
-def is_out_of_time(clock:Clock, metadata, grace_time:bool):
+def is_out_of_time(clock:Clock, metadata, grace_time:bool=False):
+    # NOTE (local test workaround): upstream starter kit calls this with 2 args
+    # at several sites but declared grace_time with no default. Defaulting it to
+    # False makes those calls valid so the pipeline can run locally. The grading
+    # server controls timing externally, so this is a test-only convenience.
     if clock.check() < 0:
         if grace_time:
             if clock.check() > -60:

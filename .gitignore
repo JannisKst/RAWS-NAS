@@ -5,3 +5,11 @@ package
 package/*
 scoring
 scoring/*
+logs/
+logs/*
+test_logs/
+partial_banks/
+partial_banks/*
+data/
+test_package.slurm
+submission.zip
